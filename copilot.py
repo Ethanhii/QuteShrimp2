@@ -1,113 +1,120 @@
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
 from google import genai
 
 
-client = genai.Client()
+# Load the local .env file and override any stale Windows
+# environment variable left from previous testing.
+ENV_PATH = Path(__file__).with_name(".env")
+load_dotenv(ENV_PATH, override=True)
 
 
-MODEL_PERFORMANCE = {
-    "water_temperature": {
-        "display_name": "Water temperature",
-        "model": "Classical reservoir",
-        "accuracy": 0.9743,
-        "threshold": 0.76,
-    },
-    "dissolved_oxygen": {
-        "display_name": "Dissolved oxygen",
-        "model": "Classical reservoir",
-        "accuracy": 0.9768,
-        "threshold": 0.62,
-    },
-    "salinity": {
-        "display_name": "Salinity",
-        "model": "QRC",
-        "accuracy": 0.7934,
-        "threshold": 0.80,
-    },
-    "ph": {
-        "display_name": "pH",
-        "model": "Classical reservoir",
-        "accuracy": 0.9841,
-        "threshold": 0.46,
-    },
-}
+def get_api_key():
+    """Load Gemini key locally or from Streamlit secrets."""
+
+    api_key = (
+        os.getenv("GEMINI_API_KEY")
+        or os.getenv("GOOGLE_API_KEY")
+    )
+
+    if api_key:
+        return api_key.strip()
+
+    # Used when deployed through Streamlit Community Cloud.
+    try:
+        import streamlit as st
+
+        cloud_key = st.secrets.get("GEMINI_API_KEY")
+
+        if cloud_key:
+            return str(cloud_key).strip()
+
+    except Exception:
+        pass
+
+    return None
 
 
-FACTOR_ALIASES = {
-    "temperature": "water_temperature",
-    "water temperature": "water_temperature",
-    "water_temperature": "water_temperature",
-    "dissolved oxygen": "dissolved_oxygen",
-    "dissolved_oxygen": "dissolved_oxygen",
-    "oxygen": "dissolved_oxygen",
-    "do": "dissolved_oxygen",
-    "salinity": "salinity",
-    "ph": "ph",
-    "pH": "ph",
-}
+def get_gemini_client():
+    """Create the Gemini client when advice is requested."""
 
+    api_key = get_api_key()
 
-def get_model_performance(top_driver):
-    normalized_driver = str(top_driver).strip().lower()
-    factor = FACTOR_ALIASES.get(normalized_driver)
+    if not api_key:
+        raise ValueError(
+            "No Gemini API key was found. Add "
+            "GEMINI_API_KEY to the local .env file "
+            "or Streamlit deployment secrets."
+        )
 
-    if factor is None:
-        return {
-            "display_name": str(top_driver),
-            "model": "Unknown",
-            "accuracy": None,
-            "threshold": None,
-        }
-
-    return MODEL_PERFORMANCE[factor]
+    return genai.Client(api_key=api_key)
 
 
 def generate_copilot_advice(result):
-    performance = get_model_performance(result["top_driver"])
+    """Generate farmer-friendly advice from risk results."""
 
-    accuracy_text = (
-        f'{performance["accuracy"]:.2%}'
-        if performance["accuracy"] is not None
-        else "Not available"
-    )
+    condition_lines = []
 
-    threshold_text = (
-        f'{performance["threshold"]:.2f}'
-        if performance["threshold"] is not None
-        else "Not available"
-    )
+    for condition in result["conditions"]:
+        status = (
+            "AT RISK"
+            if condition["alert_label"]
+            else "NORMAL"
+        )
+
+        condition_lines.append(
+            f'- {condition["display_name"]}: '
+            f'{condition["reading"]:.2f} '
+            f'{condition["unit"]}, {status}'
+        )
+
+    condition_summary = "\n".join(condition_lines)
 
     prompt = f"""
 You are an AI Copilot helping a shrimp farmer.
 
-A separate risk model has already calculated the following result:
+A separate risk model has already classified these
+pond conditions:
 
 Pond: {result["pond_id"]}
-Risk level: {result["risk_level"]}
-Risk score: {result["risk_score"]:.0%}
-Main risk factor: {performance["display_name"]}
-Selected prediction method: {performance["model"]}
-Validation accuracy: {accuracy_text}
-Alert threshold: {threshold_text}
-Temperature: {result["temperature"]} °C
-Rainfall: {result["rainfall"]} mm
-Humidity: {result["humidity"]}%
+Date: {result["date"]}
+Overall status: {result["risk_level"]}
 
-The validation accuracy describes historical model performance.
-It is not the confidence of this individual prediction.
+Water-condition results:
+{condition_summary}
 
-Do not change or recalculate the prediction.
+Do not change or recalculate the classifications.
+Do not mention models, thresholds, probabilities,
+validation accuracy, or technical machine-learning terms.
 
-Explain the result using simple language.
+Focus only on:
+1. Which water conditions are dangerous.
+2. Why those conditions may harm the shrimp.
+3. What the farmer should do immediately.
+
+If every condition is normal, explain that the pond is
+currently stable and recommend continued monitoring.
+
+Explain the result in simple Vietnamese suitable for
+a shrimp farmer.
 
 Return exactly these three short bullet points:
-- Risk explanation:
-- Main reason: Include the selected prediction method and validation accuracy.
-- Recommended action:
+- Giải thích rủi ro:
+- Nguyên nhân chính:
+- Hành động đề xuất:
 """
 
-    response = client.models.generate_content(
-        model="gemini-flash-latest",
-        contents=prompt,
-    )
+    client = get_gemini_client()
 
-    return response.text
+    try:
+        response = client.models.generate_content(
+            model="gemini-3.5-flash",
+            contents=prompt,
+        )
+
+        return response.text
+
+    finally:
+        client.close()
